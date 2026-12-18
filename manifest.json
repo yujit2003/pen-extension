@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Smooth Red Pen",
-  "version": "1.0",
+  "name": "Yujit's Pen",
+  "version": "2.0",
   "description": "Draw smooth glowing red pen strokes on any website.",
   "permissions": ["activeTab", "scripting"],
   "host_permissions": ["<all_urls>"],
@@ -9,6 +9,6 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Smooth Pen"
+    "default_title": "Yujit's Pen"
   }
 }
