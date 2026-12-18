@@ -19,39 +19,179 @@ if (!window.penInjected) {
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
 
+  const HOLD_MS = 3000; // visible time before fading starts
+  const FADE_MS = 1000; // fade-out duration
+  const SEGMENT_GAP_MS = 300; // pause that starts a new laser segment
+
+  let mode = "laser"; // laser | pen | line | rect | ellipse | text
+  let permanent = false; // applies to pen / shapes / text
   let drawing = false;
+  let startPt = null;
   let currentPath = [];
-  const strokes = [];
+  const items = []; // pen strokes, shapes, texts
+  let laserSegments = []; // hover history
+  let laserLastActivity = 0;
+  let lastMoveTime = 0;
+  let textInput = null;
 
   let penWidth = 4;
   let penColor = [255, 0, 0]; // Default red
 
+  // Opacity for something last "active" at time t: full for HOLD_MS, then linear fade.
+  function fadeOpacity(t, now) {
+    const idle = now - t;
+    if (idle <= HOLD_MS) return 1;
+    return Math.max(0, 1 - (idle - HOLD_MS) / FADE_MS);
+  }
+
+  function shapePath(type, p0, p1) {
+    const pts = [];
+    const lerp = (a, b, n) => {
+      for (let i = 0; i <= n; i++) {
+        pts.push({ x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n });
+      }
+    };
+    if (type === "line") {
+      lerp(p0, p1, 20);
+    } else if (type === "rect") {
+      const c = [p0, { x: p1.x, y: p0.y }, p1, { x: p0.x, y: p1.y }, p0];
+      for (let i = 0; i < 4; i++) lerp(c[i], c[i + 1], 12);
+    } else if (type === "ellipse") {
+      const cx = (p0.x + p1.x) / 2, cy = (p0.y + p1.y) / 2;
+      const rx = Math.abs(p1.x - p0.x) / 2, ry = Math.abs(p1.y - p0.y) / 2;
+      for (let i = 0; i <= 72; i++) {
+        const t = (i / 72) * Math.PI * 2;
+        pts.push({ x: cx + rx * Math.cos(t), y: cy + ry * Math.sin(t) });
+      }
+    }
+    return pts;
+  }
+
+  function currentShapePath() {
+    if (!drawing) return [];
+    if (mode === "pen") return currentPath;
+    if (["line", "rect", "ellipse"].includes(mode) && startPt && currentPath.length) {
+      return shapePath(mode, startPt, currentPath[currentPath.length - 1]);
+    }
+    return [];
+  }
+
+  function commitItem(item) {
+    item.permanent = permanent;
+    item.timestamp = Date.now();
+    item.color = [...penColor];
+    item.width = penWidth;
+    items.push(item);
+  }
+
   const onMouseDown = (e) => {
+    if (mode === "laser") return;
+    if (mode === "text") {
+      // Stop the canvas mousedown from stealing focus back from the new input.
+      e.preventDefault();
+      startTextInput(e.clientX, e.clientY);
+      return;
+    }
     drawing = true;
-    currentPath = [{ x: e.clientX, y: e.clientY }];
+    startPt = { x: e.clientX, y: e.clientY };
+    currentPath = [startPt];
   };
 
   const onMouseMove = (e) => {
+    const pt = { x: e.clientX, y: e.clientY };
+    if (mode === "laser") {
+      // Hover history: record without needing a click.
+      const now = Date.now();
+      if (!laserSegments.length || now - lastMoveTime > SEGMENT_GAP_MS) {
+        laserSegments.push({ path: [pt], color: [...penColor], width: penWidth });
+      } else {
+        laserSegments[laserSegments.length - 1].path.push(pt);
+      }
+      lastMoveTime = now;
+      laserLastActivity = now; // moving again (even mid-fade) restores full opacity
+      return;
+    }
     if (!drawing) return;
-    currentPath.push({ x: e.clientX, y: e.clientY });
+    currentPath.push(pt);
   };
 
   const onMouseUp = () => {
+    if (!drawing) return;
     drawing = false;
-    if (currentPath.length > 0) {
-      strokes.push({
-        path: [...currentPath],
-        timestamp: Date.now(),
-        color: [...penColor],
-        width: penWidth,
-      });
+    if (mode === "pen") {
+      if (currentPath.length > 0) commitItem({ type: "path", path: [...currentPath] });
+    } else if (currentPath.length > 1) {
+      const path = shapePath(mode, startPt, currentPath[currentPath.length - 1]);
+      if (path.length) commitItem({ type: "path", path });
     }
     currentPath = [];
+    startPt = null;
   };
+
+  function startTextInput(x, y) {
+    if (textInput) finishTextInput();
+    const input = document.createElement("input");
+    input.type = "text";
+    Object.assign(input.style, {
+      position: "fixed",
+      left: x + "px",
+      top: y - 14 + "px",
+      zIndex: 1000000,
+      font: "bold 28px sans-serif",
+      color: `rgb(${penColor.join(",")})`,
+      background: "rgba(0,0,0,0.25)",
+      border: "1px dashed #fff",
+      outline: "none",
+      padding: "2px 4px",
+      minWidth: "120px",
+    });
+    input.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") finishTextInput();
+      else if (ev.key === "Escape") {
+        input.value = "";
+        finishTextInput();
+      }
+    });
+    input.addEventListener("keyup", (ev) => ev.stopPropagation());
+    input.addEventListener("blur", () => finishTextInput());
+    document.body.appendChild(input);
+    input.dataset.x = x;
+    input.dataset.y = y;
+    textInput = input;
+    input.focus();
+  }
+
+  function finishTextInput() {
+    const input = textInput;
+    if (!input) return;
+    textInput = null;
+    const text = input.value.trim();
+    const x = parseFloat(input.dataset.x);
+    const y = parseFloat(input.dataset.y);
+    input.remove();
+    if (text) commitItem({ type: "text", text, x, y });
+  }
 
   canvas.addEventListener("mousedown", onMouseDown);
   canvas.addEventListener("mousemove", onMouseMove);
-  canvas.addEventListener("mouseup", onMouseUp);
+  window.addEventListener("mouseup", onMouseUp);
+
+  function drawGlowText(text, x, y, opacity, color, width) {
+    const [r, g, b] = color;
+    const size = 16 + width * 3;
+    ctx.save();
+    ctx.font = `bold ${size}px sans-serif`;
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = `rgba(${r},${g},${b},${opacity})`;
+    ctx.shadowBlur = 20;
+    ctx.fillStyle = `rgba(${r},${g},${b},${opacity})`;
+    ctx.fillText(text, x, y);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = `rgba(255,255,255,${opacity * 0.9})`;
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
 
   function drawLayeredStroke(path, opacity, color, width) {
     const [r, g, b] = color;
@@ -134,18 +274,39 @@ ctx.restore();
   function render() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const now = Date.now();
-    const fadeDuration = 500;
 
-    for (const stroke of strokes) {
-      const elapsed = now - stroke.timestamp;
-      const opacity = Math.max(0, 1 - elapsed / fadeDuration);
-      if (opacity > 0) {
-        drawLayeredStroke(stroke.path, opacity, stroke.color, stroke.width);
+    // Laser hover history: cleared only once the fade fully completes.
+    if (laserSegments.length) {
+      const opacity = fadeOpacity(laserLastActivity, now);
+      if (opacity <= 0) {
+        laserSegments = [];
+      } else {
+        for (const seg of laserSegments) {
+          drawLayeredStroke(seg.path, opacity, seg.color, seg.width);
+        }
       }
     }
 
-    if (currentPath.length > 1) {
-      drawLayeredStroke(currentPath, 1, penColor, penWidth);
+    // Pen strokes, shapes and text: permanent or fading.
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      const opacity = item.permanent ? 1 : fadeOpacity(item.timestamp, now);
+      if (opacity <= 0) {
+        items.splice(i, 1);
+      }
+    }
+    for (const item of items) {
+      const opacity = item.permanent ? 1 : fadeOpacity(item.timestamp, now);
+      if (item.type === "text") {
+        drawGlowText(item.text, item.x, item.y, opacity, item.color, item.width);
+      } else {
+        drawLayeredStroke(item.path, opacity, item.color, item.width);
+      }
+    }
+
+    const live = currentShapePath();
+    if (live.length > 1) {
+      drawLayeredStroke(live, 1, penColor, penWidth);
     }
 
     animationFrameId = requestAnimationFrame(render);
@@ -206,6 +367,22 @@ ctx.restore();
     </style>
     <div id="penPanel">
   <div>
+    <label>Tool:</label>
+    <select id="modeSelect">
+      <option value="laser">Laser (hover)</option>
+      <option value="pen">Pen</option>
+      <option value="line">Line</option>
+      <option value="rect">Rectangle</option>
+      <option value="ellipse">Ellipse</option>
+      <option value="text">Text</option>
+    </select>
+  </div>
+
+  <div style="margin-top:8px;">
+    <label><input type="checkbox" id="permanentToggle"> Permanent (pen/shapes/text)</label>
+  </div>
+
+  <div style="margin-top:8px;">
     <label>Width:</label>
     <input type="range" id="widthSlider" min="1" max="20" value="${penWidth}">
   </div>
@@ -242,6 +419,18 @@ ctx.restore();
   const clearBtn = document.getElementById("clearCanvas");
   const exitBtn = document.getElementById("exitBtn");
 
+  document.getElementById("modeSelect").addEventListener("change", (e) => {
+    finishTextInput();
+    mode = e.target.value;
+    drawing = false;
+    currentPath = [];
+    canvas.style.cursor = mode === "text" ? "text" : "crosshair";
+  });
+  document.getElementById("permanentToggle").addEventListener("change", (e) => {
+    permanent = e.target.checked;
+  });
+  canvas.style.cursor = "crosshair";
+
   widthSlider.addEventListener("input", () => {
     penWidth = parseInt(widthSlider.value);
   });
@@ -256,17 +445,19 @@ ctx.restore();
   });
 
   clearBtn.addEventListener("click", () => {
-    strokes.length = 0;
+    items.length = 0;
+    laserSegments = [];
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   });
 
   exitBtn.addEventListener("click", () => {
     cancelAnimationFrame(animationFrameId);
+    if (textInput) { textInput.remove(); textInput = null; }
+    window.removeEventListener("mouseup", onMouseUp);
     canvas.remove();
     panel.remove();
     canvas.removeEventListener("mousedown", onMouseDown);
     canvas.removeEventListener("mousemove", onMouseMove);
-    canvas.removeEventListener("mouseup", onMouseUp);
     window.penInjected = false;
   });
 }
